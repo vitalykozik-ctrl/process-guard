@@ -145,7 +145,7 @@ final class ProcessScanner {
                     category: .orphanMCP
                 ))
             } else if cpu >= threshold && !systemExcludedNames.contains(shortName) {
-                let subtitle = buildSubtitle(pid: pid, cpu: cpu, rssMB: rssMB, elapsed: elapsed, note: "высокий CPU")
+                let subtitle = buildSubtitle(pid: pid, cpu: cpu, rssMB: rssMB, elapsed: elapsed, note: nil)
                 highCPU.append(ProcessItem(
                     id: pid,
                     pid: pid,
@@ -229,10 +229,14 @@ final class ProcessScanner {
         return URL(fileURLWithPath: firstToken).lastPathComponent
     }
 
-    private static func buildSubtitle(pid: Int32, cpu: Double, rssMB: Double, elapsed: String, note: String) -> String {
+    private static func buildSubtitle(pid: Int32, cpu: Double, rssMB: Double, elapsed: String, note: String?) -> String {
         let cpuStr = String(format: "%.1f%%", cpu)
         let memStr = String(format: "%.0f МБ", rssMB)
-        return "PID \(pid) • \(cpuStr) • \(memStr) • \(elapsed) • \(note)"
+        let base = "PID \(pid) • \(cpuStr) • \(memStr) • \(elapsed)"
+        if let note = note, !note.isEmpty {
+            return "\(base) • \(note)"
+        }
+        return base
     }
 
     private static func splitLeadingFields(_ s: String, count: Int) -> [String] {
@@ -280,7 +284,7 @@ final class ProcessScanner {
 // MARK: - Popover UI Controller
 
 final class PopoverViewController: NSViewController {
-    static let popoverWidth: CGFloat = 356
+    static let popoverWidth: CGFloat = 392
     private static let emptyContentHeight: CGFloat = 54
     private static let maxScrollHeight: CGFloat = 290
     private static let headerHeight: CGFloat = 50
@@ -343,17 +347,23 @@ final class PopoverViewController: NSViewController {
         statusLabel.font = NSFont.systemFont(ofSize: 11, weight: .medium)
         statusLabel.textColor = .secondaryLabelColor
         statusLabel.lineBreakMode = .byTruncatingTail
+        statusLabel.usesSingleLineMode = true
+        statusLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
         let titleStack = NSStackView(views: [titleLabel, statusLabel])
         titleStack.orientation = .vertical
         titleStack.alignment = .leading
         titleStack.spacing = 1
+        titleStack.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
         let spacer = NSView()
         spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        spacer.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
         timestampLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 10, weight: .regular)
         timestampLabel.textColor = .tertiaryLabelColor
+        timestampLabel.setContentHuggingPriority(.required, for: .horizontal)
+        timestampLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
 
         let refreshBtn = NSButton()
         refreshBtn.bezelStyle = .inline
@@ -363,6 +373,8 @@ final class PopoverViewController: NSViewController {
         refreshBtn.target = self
         refreshBtn.action = #selector(refreshClicked)
         refreshBtn.toolTip = "Обновить список"
+        refreshBtn.setContentHuggingPriority(.required, for: .horizontal)
+        refreshBtn.setContentCompressionResistancePriority(.required, for: .horizontal)
         disableFocusRing(refreshBtn)
 
         header.addArrangedSubview(titleStack)
@@ -419,6 +431,7 @@ final class PopoverViewController: NSViewController {
         autoScanCheckbox.font = NSFont.systemFont(ofSize: 11)
         autoScanCheckbox.target = self
         autoScanCheckbox.action = #selector(autoScanChanged)
+        autoScanCheckbox.setContentCompressionResistancePriority(.required, for: .horizontal)
         disableFocusRing(autoScanCheckbox)
 
         autoCleanCheckbox.state = Preferences.shared.autoCleanOrphans ? .on : .off
@@ -427,16 +440,20 @@ final class PopoverViewController: NSViewController {
         autoCleanCheckbox.toolTip = "Автоматически завершать только осиротевшие MCP/dev-процессы (PPID=1). Защищённые службы и высокий CPU не затрагиваются."
         autoCleanCheckbox.target = self
         autoCleanCheckbox.action = #selector(autoCleanChanged)
+        autoCleanCheckbox.setContentCompressionResistancePriority(.required, for: .horizontal)
         disableFocusRing(autoCleanCheckbox)
 
         let footerSpacer = NSView()
         footerSpacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        footerSpacer.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
         let quitBtn = NSButton(title: "Выход", target: self, action: #selector(quitClicked))
         quitBtn.bezelStyle = .inline
         quitBtn.isBordered = false
         quitBtn.font = NSFont.systemFont(ofSize: 11, weight: .medium)
         quitBtn.contentTintColor = .secondaryLabelColor
+        quitBtn.setContentHuggingPriority(.required, for: .horizontal)
+        quitBtn.setContentCompressionResistancePriority(.required, for: .horizontal)
         disableFocusRing(quitBtn)
 
         togglesStack.addArrangedSubview(autoScanCheckbox)
@@ -457,6 +474,8 @@ final class PopoverViewController: NSViewController {
         killAllHeightConstraint = killAllH
 
         NSLayoutConstraint.activate([
+            root.widthAnchor.constraint(equalToConstant: Self.popoverWidth),
+
             header.topAnchor.constraint(equalTo: root.topAnchor, constant: 10),
             header.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 12),
             header.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -12),
@@ -626,23 +645,33 @@ final class PopoverViewController: NSViewController {
         let nameLabel = NSTextField(labelWithString: item.displayName)
         nameLabel.font = NSFont.systemFont(ofSize: 12, weight: .semibold)
         nameLabel.lineBreakMode = .byTruncatingTail
+        nameLabel.usesSingleLineMode = true
+        nameLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        nameLabel.setContentHuggingPriority(.defaultLow, for: .horizontal)
 
         let subLabel = NSTextField(labelWithString: item.subtitle)
         subLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 10, weight: .regular)
         subLabel.textColor = .secondaryLabelColor
         subLabel.lineBreakMode = .byTruncatingTail
+        subLabel.usesSingleLineMode = true
+        subLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        subLabel.setContentHuggingPriority(.defaultLow, for: .horizontal)
 
         let textStack = NSStackView(views: [nameLabel, subLabel])
         textStack.orientation = .vertical
         textStack.alignment = .leading
         textStack.spacing = 1
         textStack.translatesAutoresizingMaskIntoConstraints = false
+        textStack.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        textStack.setContentHuggingPriority(.defaultLow, for: .horizontal)
 
         let killBtn = KillButton(title: "Завершить", target: self, action: #selector(rowKillClicked(_:)))
         killBtn.item = item
         killBtn.bezelStyle = .rounded
         killBtn.controlSize = .small
         killBtn.contentTintColor = item.category == .orphanMCP ? .systemRed : .systemOrange
+        killBtn.setContentHuggingPriority(.required, for: .horizontal)
+        killBtn.setContentCompressionResistancePriority(.required, for: .horizontal)
         disableFocusRing(killBtn)
         killBtn.translatesAutoresizingMaskIntoConstraints = false
 
@@ -653,12 +682,11 @@ final class PopoverViewController: NSViewController {
         NSLayoutConstraint.activate([
             textStack.topAnchor.constraint(equalTo: card.topAnchor, constant: 6),
             textStack.bottomAnchor.constraint(equalTo: card.bottomAnchor, constant: -6),
-            textStack.leadingAnchor.constraint(equalTo: card.leadingAnchor, constant: 9),
-            textStack.trailingAnchor.constraint(lessThanOrEqualTo: killBtn.leadingAnchor, constant: -8),
+            textStack.leadingAnchor.constraint(equalTo: card.leadingAnchor, constant: 10),
+            textStack.trailingAnchor.constraint(equalTo: killBtn.leadingAnchor, constant: -8),
 
             killBtn.centerYAnchor.constraint(equalTo: card.centerYAnchor),
             killBtn.trailingAnchor.constraint(equalTo: card.trailingAnchor, constant: -8),
-            killBtn.widthAnchor.constraint(greaterThanOrEqualToConstant: 70),
         ])
 
         return card
