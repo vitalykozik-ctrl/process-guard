@@ -1,0 +1,13 @@
+# macOS build artifacts
+build/
+*.app
+*.icns.tmp
+
+# macOS system files
+.DS_Store
+._*
+
+# Logs and temp
+*.log
+*.tmp
+*.swp
