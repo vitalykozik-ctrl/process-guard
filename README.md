@@ -40,7 +40,7 @@
 
 ### Вариант 1: Готовое приложение из Releases
 
-1. Скачайте `ProcessGuard-v1.0.0-macOS.zip` на странице [Releases](../../releases).
+1. Скачайте `ProcessGuard-v1.0.1-macOS.zip` на странице [Releases](../../releases).
 2. Распакуйте и переместите `ProcessGuard.app` в `/Applications` или `~/Applications`.
 3. Приложение подписано локально (ad-hoc, без платной Apple Developer подписи). Если macOS заблокирует первый запуск, снимите карантин командой:
 
