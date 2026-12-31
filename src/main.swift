@@ -1,4 +1,5 @@
 import AppKit
+import SwiftUI
 import Foundation
 
 // MARK: - Models
@@ -17,14 +18,13 @@ struct ProcessItem: Identifiable, Hashable {
     let elapsed: String
     let command: String
     let displayName: String
-    let subtitle: String
     let category: ProcessCategory
 }
 
-struct ScanResult {
-    let orphans: [ProcessItem]
-    let highCPU: [ProcessItem]
-    let timestamp: Date
+struct ScanResult: Equatable {
+    var orphans: [ProcessItem] = []
+    var highCPU: [ProcessItem] = []
+    var timestamp: Date = Date()
 }
 
 // MARK: - Preferences
@@ -49,6 +49,14 @@ final class Preferences {
     var autoCleanOrphans: Bool {
         get { defaults.bool(forKey: Keys.autoCleanOrphans) }
         set { defaults.set(newValue, forKey: Keys.autoCleanOrphans) }
+    }
+}
+
+// MARK: - Formatting
+
+enum Fmt {
+    static func memory(_ mb: Double) -> String {
+        mb >= 1024 ? String(format: "%.1f ГБ", mb / 1024) : "\(Int(mb.rounded())) МБ"
     }
 }
 
@@ -131,7 +139,6 @@ final class ProcessScanner {
             let isOrphanMCP = (ppid == 1) && isMCPLike(command)
 
             if isOrphanMCP {
-                let subtitle = buildSubtitle(pid: pid, cpu: cpu, rssMB: rssMB, elapsed: elapsed, note: "PPID=1")
                 orphans.append(ProcessItem(
                     id: pid,
                     pid: pid,
@@ -141,11 +148,9 @@ final class ProcessScanner {
                     elapsed: elapsed,
                     command: command,
                     displayName: shortName,
-                    subtitle: subtitle,
                     category: .orphanMCP
                 ))
             } else if cpu >= threshold && !systemExcludedNames.contains(shortName) {
-                let subtitle = buildSubtitle(pid: pid, cpu: cpu, rssMB: rssMB, elapsed: elapsed, note: nil)
                 highCPU.append(ProcessItem(
                     id: pid,
                     pid: pid,
@@ -155,7 +160,6 @@ final class ProcessScanner {
                     elapsed: elapsed,
                     command: command,
                     displayName: shortName,
-                    subtitle: subtitle,
                     category: .highCPU
                 ))
             }
@@ -229,16 +233,6 @@ final class ProcessScanner {
         return URL(fileURLWithPath: firstToken).lastPathComponent
     }
 
-    private static func buildSubtitle(pid: Int32, cpu: Double, rssMB: Double, elapsed: String, note: String?) -> String {
-        let cpuStr = String(format: "%.1f%%", cpu)
-        let memStr = String(format: "%.0f МБ", rssMB)
-        let base = "PID \(pid) • \(cpuStr) • \(memStr) • \(elapsed)"
-        if let note = note, !note.isEmpty {
-            return "\(base) • \(note)"
-        }
-        return base
-    }
-
     private static func splitLeadingFields(_ s: String, count: Int) -> [String] {
         var result: [String] = []
         var idx = s.startIndex
@@ -281,456 +275,318 @@ final class ProcessScanner {
     }
 }
 
-// MARK: - Popover UI Controller
+// MARK: - ViewModel
 
-final class PopoverViewController: NSViewController {
-    static let popoverWidth: CGFloat = 392
-    private static let emptyContentHeight: CGFloat = 54
-    private static let maxScrollHeight: CGFloat = 290
-    private static let headerHeight: CGFloat = 50
-    private static let footerHeight: CGFloat = 54
-    private static let actionBarHeight: CGFloat = 34
+@MainActor
+final class GuardModel: ObservableObject {
+    @Published var scan = ScanResult()
+    @Published var busy = false
+    @Published var totalCleaned = 0
+    @Published var autoScan: Bool = Preferences.shared.autoScan {
+        didSet {
+            Preferences.shared.autoScan = autoScan
+            onTimerSettingChanged?()
+        }
+    }
+    @Published var autoClean: Bool = Preferences.shared.autoCleanOrphans {
+        didSet {
+            Preferences.shared.autoCleanOrphans = autoClean
+            if autoClean { refresh() }
+        }
+    }
 
-    var onRefreshRequested: (() -> Void)?
-    var onKillItem: ((ProcessItem) -> Void)?
-    var onKillAllOrphans: (([ProcessItem]) -> Void)?
-    var onToggleAutoScan: ((Bool) -> Void)?
-    var onToggleAutoClean: ((Bool) -> Void)?
-    var onPreferredHeightChanged: ((NSSize) -> Void)?
+    var onDataUpdated: (() -> Void)?
+    var onTimerSettingChanged: (() -> Void)?
     var onQuit: (() -> Void)?
+    var onRequestKill: ((ProcessItem) -> Void)?
+    var onRequestKillAll: (([ProcessItem]) -> Void)?
 
-    private let stackView = NSStackView()
-    private let scrollView = NSScrollView()
-    private let contentContainer = NSView()
-    private let statusLabel = NSTextField(labelWithString: "Проверка…")
-    private let timestampLabel = NSTextField(labelWithString: "")
-    private let autoScanCheckbox = NSButton(checkboxWithTitle: "Автоскан (30 с)", target: nil, action: nil)
-    private let autoCleanCheckbox = NSButton(checkboxWithTitle: "Автоочистка PPID=1", target: nil, action: nil)
-    private let killAllButton = NSButton(title: "Очистить осиротевшие", target: nil, action: nil)
-    private let killAllContainer = NSView()
-    private var scrollHeightConstraint: NSLayoutConstraint?
-    private var killAllHeightConstraint: NSLayoutConstraint?
+    private var isScanning = false
 
-    private var currentScan = ScanResult(orphans: [], highCPU: [], timestamp: Date())
-    private var pendingUpdate: (ScanResult, Int)?
+    func refresh() {
+        guard !isScanning else { return }
+        isScanning = true
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            let result = ProcessScanner.scan()
+            DispatchQueue.main.async {
+                guard let self = self else { return }
 
-    override func loadView() {
-        let root = NSVisualEffectView(frame: NSRect(x: 0, y: 0, width: Self.popoverWidth, height: 170))
-        root.material = .popover
-        root.blendingMode = .behindWindow
-        root.state = .active
-        self.view = root
-
-        buildLayout(in: root)
-        if let (scan, cleaned) = pendingUpdate {
-            pendingUpdate = nil
-            update(with: scan, totalCleaned: cleaned)
-        }
-    }
-
-    private func disableFocusRing(_ control: NSControl) {
-        control.refusesFirstResponder = true
-        control.focusRingType = .none
-    }
-
-    private func buildLayout(in root: NSView) {
-        // Header
-        let header = NSStackView()
-        header.orientation = .horizontal
-        header.alignment = .centerY
-        header.spacing = 8
-        header.translatesAutoresizingMaskIntoConstraints = false
-
-        let titleLabel = NSTextField(labelWithString: "Process Guard")
-        titleLabel.font = NSFont.systemFont(ofSize: 13, weight: .semibold)
-
-        statusLabel.font = NSFont.systemFont(ofSize: 11, weight: .medium)
-        statusLabel.textColor = .secondaryLabelColor
-        statusLabel.lineBreakMode = .byTruncatingTail
-        statusLabel.usesSingleLineMode = true
-        statusLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-
-        let titleStack = NSStackView(views: [titleLabel, statusLabel])
-        titleStack.orientation = .vertical
-        titleStack.alignment = .leading
-        titleStack.spacing = 1
-        titleStack.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-
-        let spacer = NSView()
-        spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
-        spacer.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-
-        timestampLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 10, weight: .regular)
-        timestampLabel.textColor = .tertiaryLabelColor
-        timestampLabel.setContentHuggingPriority(.required, for: .horizontal)
-        timestampLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
-
-        let refreshBtn = NSButton()
-        refreshBtn.bezelStyle = .inline
-        refreshBtn.isBordered = false
-        refreshBtn.image = NSImage(systemSymbolName: "arrow.clockwise", accessibilityDescription: "Обновить")
-        refreshBtn.contentTintColor = .secondaryLabelColor
-        refreshBtn.target = self
-        refreshBtn.action = #selector(refreshClicked)
-        refreshBtn.toolTip = "Обновить список"
-        refreshBtn.setContentHuggingPriority(.required, for: .horizontal)
-        refreshBtn.setContentCompressionResistancePriority(.required, for: .horizontal)
-        disableFocusRing(refreshBtn)
-
-        header.addArrangedSubview(titleStack)
-        header.addArrangedSubview(spacer)
-        header.addArrangedSubview(timestampLabel)
-        header.addArrangedSubview(refreshBtn)
-
-        let topDivider = NSBox()
-        topDivider.boxType = .separator
-        topDivider.translatesAutoresizingMaskIntoConstraints = false
-
-        // Scrollable content
-        scrollView.translatesAutoresizingMaskIntoConstraints = false
-        scrollView.hasVerticalScroller = true
-        scrollView.autohidesScrollers = true
-        scrollView.drawsBackground = false
-        scrollView.borderType = .noBorder
-        scrollView.automaticallyAdjustsContentInsets = false
-
-        stackView.orientation = .vertical
-        stackView.alignment = .leading
-        stackView.spacing = 6
-        stackView.edgeInsets = NSEdgeInsets(top: 8, left: 12, bottom: 8, right: 12)
-        stackView.translatesAutoresizingMaskIntoConstraints = false
-
-        contentContainer.translatesAutoresizingMaskIntoConstraints = false
-        contentContainer.addSubview(stackView)
-        scrollView.documentView = contentContainer
-
-        // Action bar (only visible when orphans exist)
-        killAllContainer.translatesAutoresizingMaskIntoConstraints = false
-        killAllButton.translatesAutoresizingMaskIntoConstraints = false
-        killAllButton.bezelStyle = .rounded
-        killAllButton.controlSize = .small
-        killAllButton.contentTintColor = .systemRed
-        killAllButton.target = self
-        killAllButton.action = #selector(killAllClicked)
-        disableFocusRing(killAllButton)
-        killAllContainer.addSubview(killAllButton)
-
-        let bottomDivider = NSBox()
-        bottomDivider.boxType = .separator
-        bottomDivider.translatesAutoresizingMaskIntoConstraints = false
-
-        // Footer (2 compact rows: toggles + quit)
-        let togglesStack = NSStackView()
-        togglesStack.orientation = .horizontal
-        togglesStack.alignment = .centerY
-        togglesStack.spacing = 12
-        togglesStack.translatesAutoresizingMaskIntoConstraints = false
-
-        autoScanCheckbox.state = Preferences.shared.autoScan ? .on : .off
-        autoScanCheckbox.controlSize = .small
-        autoScanCheckbox.font = NSFont.systemFont(ofSize: 11)
-        autoScanCheckbox.target = self
-        autoScanCheckbox.action = #selector(autoScanChanged)
-        autoScanCheckbox.setContentCompressionResistancePriority(.required, for: .horizontal)
-        disableFocusRing(autoScanCheckbox)
-
-        autoCleanCheckbox.state = Preferences.shared.autoCleanOrphans ? .on : .off
-        autoCleanCheckbox.controlSize = .small
-        autoCleanCheckbox.font = NSFont.systemFont(ofSize: 11)
-        autoCleanCheckbox.toolTip = "Автоматически завершать только осиротевшие MCP/dev-процессы (PPID=1). Защищённые службы и высокий CPU не затрагиваются."
-        autoCleanCheckbox.target = self
-        autoCleanCheckbox.action = #selector(autoCleanChanged)
-        autoCleanCheckbox.setContentCompressionResistancePriority(.required, for: .horizontal)
-        disableFocusRing(autoCleanCheckbox)
-
-        let footerSpacer = NSView()
-        footerSpacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
-        footerSpacer.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-
-        let quitBtn = NSButton(title: "Выход", target: self, action: #selector(quitClicked))
-        quitBtn.bezelStyle = .inline
-        quitBtn.isBordered = false
-        quitBtn.font = NSFont.systemFont(ofSize: 11, weight: .medium)
-        quitBtn.contentTintColor = .secondaryLabelColor
-        quitBtn.setContentHuggingPriority(.required, for: .horizontal)
-        quitBtn.setContentCompressionResistancePriority(.required, for: .horizontal)
-        disableFocusRing(quitBtn)
-
-        togglesStack.addArrangedSubview(autoScanCheckbox)
-        togglesStack.addArrangedSubview(autoCleanCheckbox)
-        togglesStack.addArrangedSubview(footerSpacer)
-        togglesStack.addArrangedSubview(quitBtn)
-
-        root.addSubview(header)
-        root.addSubview(topDivider)
-        root.addSubview(scrollView)
-        root.addSubview(killAllContainer)
-        root.addSubview(bottomDivider)
-        root.addSubview(togglesStack)
-
-        let scrollH = scrollView.heightAnchor.constraint(equalToConstant: Self.emptyContentHeight)
-        let killAllH = killAllContainer.heightAnchor.constraint(equalToConstant: 0)
-        scrollHeightConstraint = scrollH
-        killAllHeightConstraint = killAllH
-
-        NSLayoutConstraint.activate([
-            root.widthAnchor.constraint(equalToConstant: Self.popoverWidth),
-
-            header.topAnchor.constraint(equalTo: root.topAnchor, constant: 10),
-            header.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 12),
-            header.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -12),
-
-            topDivider.topAnchor.constraint(equalTo: header.bottomAnchor, constant: 8),
-            topDivider.leadingAnchor.constraint(equalTo: root.leadingAnchor),
-            topDivider.trailingAnchor.constraint(equalTo: root.trailingAnchor),
-
-            scrollView.topAnchor.constraint(equalTo: topDivider.bottomAnchor),
-            scrollView.leadingAnchor.constraint(equalTo: root.leadingAnchor),
-            scrollView.trailingAnchor.constraint(equalTo: root.trailingAnchor),
-            scrollH,
-
-            contentContainer.widthAnchor.constraint(equalTo: scrollView.widthAnchor),
-            stackView.topAnchor.constraint(equalTo: contentContainer.topAnchor),
-            stackView.leadingAnchor.constraint(equalTo: contentContainer.leadingAnchor),
-            stackView.trailingAnchor.constraint(equalTo: contentContainer.trailingAnchor),
-            stackView.bottomAnchor.constraint(equalTo: contentContainer.bottomAnchor),
-
-            killAllContainer.topAnchor.constraint(equalTo: scrollView.bottomAnchor),
-            killAllContainer.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 12),
-            killAllContainer.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -12),
-            killAllH,
-
-            killAllButton.leadingAnchor.constraint(equalTo: killAllContainer.leadingAnchor),
-            killAllButton.trailingAnchor.constraint(equalTo: killAllContainer.trailingAnchor),
-            killAllButton.centerYAnchor.constraint(equalTo: killAllContainer.centerYAnchor),
-
-            bottomDivider.topAnchor.constraint(equalTo: killAllContainer.bottomAnchor, constant: 2),
-            bottomDivider.leadingAnchor.constraint(equalTo: root.leadingAnchor),
-            bottomDivider.trailingAnchor.constraint(equalTo: root.trailingAnchor),
-
-            togglesStack.topAnchor.constraint(equalTo: bottomDivider.bottomAnchor, constant: 8),
-            togglesStack.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 12),
-            togglesStack.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -12),
-            togglesStack.bottomAnchor.constraint(equalTo: root.bottomAnchor, constant: -9),
-        ])
-    }
-
-    func update(with result: ScanResult, totalCleaned: Int) {
-        currentScan = result
-        guard isViewLoaded else {
-            pendingUpdate = (result, totalCleaned)
-            return
-        }
-
-        let formatter = DateFormatter()
-        formatter.dateFormat = "HH:mm:ss"
-        timestampLabel.stringValue = formatter.string(from: result.timestamp)
-
-        let total = result.orphans.count + result.highCPU.count
-        if total == 0 {
-            if totalCleaned > 0 {
-                statusLabel.stringValue = "Всё чисто • очищено: \(totalCleaned)"
-            } else {
-                statusLabel.stringValue = "Всё чисто"
-            }
-            statusLabel.textColor = .systemGreen
-        } else {
-            var parts: [String] = []
-            if !result.orphans.isEmpty { parts.append("Осиротевших: \(result.orphans.count)") }
-            if !result.highCPU.isEmpty { parts.append("CPU: \(result.highCPU.count)") }
-            statusLabel.stringValue = parts.joined(separator: " • ")
-            statusLabel.textColor = result.orphans.isEmpty ? .systemOrange : .systemRed
-        }
-
-        let hasOrphans = !result.orphans.isEmpty
-        killAllContainer.isHidden = !hasOrphans
-        killAllHeightConstraint?.constant = hasOrphans ? Self.actionBarHeight : 0
-        if hasOrphans {
-            killAllButton.title = "Очистить все осиротевшие (\(result.orphans.count))"
-        }
-
-        // Перестраиваем список
-        for v in stackView.arrangedSubviews {
-            stackView.removeArrangedSubview(v)
-            v.removeFromSuperview()
-        }
-
-        if total == 0 {
-            let emptyView = makeEmptyState()
-            stackView.addArrangedSubview(emptyView)
-            emptyView.widthAnchor.constraint(equalTo: stackView.widthAnchor, constant: -24).isActive = true
-        } else {
-            if !result.orphans.isEmpty {
-                stackView.addArrangedSubview(makeSectionHeader("ОСИРОТЕВШИЕ MCP / DEV (PPID = 1)", color: .systemRed))
-                for item in result.orphans {
-                    let row = makeRow(for: item)
-                    stackView.addArrangedSubview(row)
-                    row.widthAnchor.constraint(equalTo: stackView.widthAnchor, constant: -24).isActive = true
+                if self.autoClean && !result.orphans.isEmpty {
+                    self.busy = true
+                    ProcessScanner.terminateAll(result.orphans) { [weak self] killed in
+                        guard let self = self else { return }
+                        self.totalCleaned += killed
+                        let fresh = ProcessScanner.scan()
+                        self.scan = fresh
+                        self.busy = false
+                        self.isScanning = false
+                        self.onDataUpdated?()
+                    }
+                    return
                 }
-            }
 
-            if !result.highCPU.isEmpty {
-                stackView.addArrangedSubview(makeSectionHeader("ВЫСОКАЯ НАГРУЗКА CPU (≥ 50%)", color: .systemOrange))
-                for item in result.highCPU {
-                    let row = makeRow(for: item)
-                    stackView.addArrangedSubview(row)
-                    row.widthAnchor.constraint(equalTo: stackView.widthAnchor, constant: -24).isActive = true
-                }
+                self.scan = result
+                self.isScanning = false
+                self.onDataUpdated?()
             }
         }
-
-        // Пересчитываем точную компактную высоту под контент
-        view.layoutSubtreeIfNeeded()
-        stackView.layoutSubtreeIfNeeded()
-        let contentHeight = total == 0
-            ? Self.emptyContentHeight
-            : min(Self.maxScrollHeight, max(Self.emptyContentHeight, ceil(stackView.fittingSize.height) + 2))
-        scrollHeightConstraint?.constant = contentHeight
-
-        let totalHeight = Self.headerHeight + contentHeight + (hasOrphans ? Self.actionBarHeight : 0) + Self.footerHeight
-        let targetSize = NSSize(width: Self.popoverWidth, height: totalHeight)
-        onPreferredHeightChanged?(targetSize)
-    }
-
-    private func makeEmptyState() -> NSView {
-        let row = NSStackView()
-        row.orientation = .horizontal
-        row.alignment = .centerY
-        row.spacing = 8
-        row.translatesAutoresizingMaskIntoConstraints = false
-
-        let icon = NSImageView()
-        icon.image = NSImage(systemSymbolName: "checkmark.circle.fill", accessibilityDescription: "OK")
-        icon.contentTintColor = .systemGreen
-        icon.translatesAutoresizingMaskIntoConstraints = false
-
-        let label = NSTextField(labelWithString: "Зависших MCP-процессов и перегрузок CPU нет.")
-        label.font = NSFont.systemFont(ofSize: 12)
-        label.textColor = .secondaryLabelColor
-        label.lineBreakMode = .byTruncatingTail
-
-        row.addArrangedSubview(icon)
-        row.addArrangedSubview(label)
-
-        let container = NSView()
-        container.translatesAutoresizingMaskIntoConstraints = false
-        container.addSubview(row)
-        NSLayoutConstraint.activate([
-            container.heightAnchor.constraint(equalToConstant: 38),
-            icon.widthAnchor.constraint(equalToConstant: 18),
-            icon.heightAnchor.constraint(equalToConstant: 18),
-            row.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 4),
-            row.trailingAnchor.constraint(lessThanOrEqualTo: container.trailingAnchor, constant: -4),
-            row.centerYAnchor.constraint(equalTo: container.centerYAnchor),
-        ])
-        return container
-    }
-
-    private func makeSectionHeader(_ text: String, color: NSColor) -> NSView {
-        let label = NSTextField(labelWithString: text)
-        label.font = NSFont.systemFont(ofSize: 10, weight: .bold)
-        label.textColor = color
-        return label
-    }
-
-    private func makeRow(for item: ProcessItem) -> NSView {
-        let card = NSView()
-        card.wantsLayer = true
-        card.layer?.backgroundColor = NSColor.controlBackgroundColor.withAlphaComponent(0.55).cgColor
-        card.layer?.cornerRadius = 7
-        card.layer?.borderWidth = 0.5
-        card.layer?.borderColor = NSColor.separatorColor.cgColor
-        card.translatesAutoresizingMaskIntoConstraints = false
-
-        let nameLabel = NSTextField(labelWithString: item.displayName)
-        nameLabel.font = NSFont.systemFont(ofSize: 12, weight: .semibold)
-        nameLabel.lineBreakMode = .byTruncatingTail
-        nameLabel.usesSingleLineMode = true
-        nameLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        nameLabel.setContentHuggingPriority(.defaultLow, for: .horizontal)
-
-        let subLabel = NSTextField(labelWithString: item.subtitle)
-        subLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 10, weight: .regular)
-        subLabel.textColor = .secondaryLabelColor
-        subLabel.lineBreakMode = .byTruncatingTail
-        subLabel.usesSingleLineMode = true
-        subLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        subLabel.setContentHuggingPriority(.defaultLow, for: .horizontal)
-
-        let textStack = NSStackView(views: [nameLabel, subLabel])
-        textStack.orientation = .vertical
-        textStack.alignment = .leading
-        textStack.spacing = 1
-        textStack.translatesAutoresizingMaskIntoConstraints = false
-        textStack.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        textStack.setContentHuggingPriority(.defaultLow, for: .horizontal)
-
-        let killBtn = KillButton(title: "Завершить", target: self, action: #selector(rowKillClicked(_:)))
-        killBtn.item = item
-        killBtn.bezelStyle = .rounded
-        killBtn.controlSize = .small
-        killBtn.contentTintColor = item.category == .orphanMCP ? .systemRed : .systemOrange
-        killBtn.setContentHuggingPriority(.required, for: .horizontal)
-        killBtn.setContentCompressionResistancePriority(.required, for: .horizontal)
-        disableFocusRing(killBtn)
-        killBtn.translatesAutoresizingMaskIntoConstraints = false
-
-        card.toolTip = item.command
-        card.addSubview(textStack)
-        card.addSubview(killBtn)
-
-        NSLayoutConstraint.activate([
-            textStack.topAnchor.constraint(equalTo: card.topAnchor, constant: 6),
-            textStack.bottomAnchor.constraint(equalTo: card.bottomAnchor, constant: -6),
-            textStack.leadingAnchor.constraint(equalTo: card.leadingAnchor, constant: 10),
-            textStack.trailingAnchor.constraint(equalTo: killBtn.leadingAnchor, constant: -8),
-
-            killBtn.centerYAnchor.constraint(equalTo: card.centerYAnchor),
-            killBtn.trailingAnchor.constraint(equalTo: card.trailingAnchor, constant: -8),
-        ])
-
-        return card
-    }
-
-    @objc private func refreshClicked() {
-        onRefreshRequested?()
-    }
-
-    @objc private func rowKillClicked(_ sender: KillButton) {
-        guard let item = sender.item else { return }
-        onKillItem?(item)
-    }
-
-    @objc private func killAllClicked() {
-        onKillAllOrphans?(currentScan.orphans)
-    }
-
-    @objc private func autoScanChanged() {
-        onToggleAutoScan?(autoScanCheckbox.state == .on)
-    }
-
-    @objc private func autoCleanChanged() {
-        onToggleAutoClean?(autoCleanCheckbox.state == .on)
-    }
-
-    @objc private func quitClicked() {
-        onQuit?()
     }
 }
 
-final class KillButton: NSButton {
-    var item: ProcessItem?
+// MARK: - SwiftUI Panel (в стиле «Локалок»)
+
+struct PanelView: View {
+    static let width: CGFloat = 400
+    @ObservedObject var model: GuardModel
+
+    var body: some View {
+        let orphans = model.scan.orphans
+        let highCPU = model.scan.highCPU
+        let totalIssues = orphans.count + highCPU.count
+
+        VStack(alignment: .leading, spacing: 0) {
+            // Шапка (как в «Локалках»)
+            HStack(spacing: 6) {
+                Text("Process Guard")
+                    .font(.system(size: 13, weight: .semibold))
+                Text("\(totalIssues)")
+                    .font(.system(size: 13))
+                    .foregroundStyle(totalIssues == 0 ? AnyShapeStyle(.secondary) : AnyShapeStyle(orphans.isEmpty ? Color.orange : Color.red))
+                    .monospacedDigit()
+                Spacer()
+                if model.busy {
+                    ProgressView().controlSize(.small)
+                }
+                IconButton(symbol: "arrow.clockwise", help: "Обновить") {
+                    model.refresh()
+                }
+            }
+            .padding(.horizontal, 14)
+            .padding(.top, 12)
+            .padding(.bottom, 8)
+
+            // Осиротевшие MCP / dev-процессы
+            if orphans.isEmpty && highCPU.isEmpty {
+                HStack(spacing: 6) {
+                    Spacer()
+                    Image(systemName: "checkmark.circle")
+                        .font(.system(size: 12))
+                        .foregroundStyle(.secondary)
+                    Text(model.totalCleaned > 0 ? "Всё чисто · очищено \(model.totalCleaned)" : "Всё чисто")
+                        .font(.system(size: 12))
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                }
+                .padding(.vertical, 18)
+            } else {
+                if !orphans.isEmpty {
+                    Text("Осиротевшие MCP / dev (PPID = 1)")
+                        .font(.system(size: 12, weight: .semibold))
+                        .padding(.horizontal, 14)
+                        .padding(.top, 4)
+                        .padding(.bottom, 4)
+
+                    let orphanRows = VStack(spacing: 0) {
+                        ForEach(orphans) { item in
+                            ProcessRow(item: item) { model.onRequestKill?(item) }
+                        }
+                    }
+                    if orphans.count <= 6 {
+                        orphanRows
+                    } else {
+                        ScrollView { orphanRows }
+                            .frame(height: 6 * ProcessRow.height)
+                    }
+
+                    HStack(spacing: 8) {
+                        Button("Очистить все (\(orphans.count))") {
+                            model.onRequestKillAll?(orphans)
+                        }
+                        .disabled(model.busy)
+                        Spacer()
+                    }
+                    .controlSize(.small)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 10)
+                }
+
+                // Высокая нагрузка CPU
+                if !highCPU.isEmpty {
+                    if !orphans.isEmpty { Divider() }
+                    Text("Высокая нагрузка CPU (≥ 50%)")
+                        .font(.system(size: 12, weight: .semibold))
+                        .padding(.horizontal, 14)
+                        .padding(.top, orphans.isEmpty ? 4 : 10)
+                        .padding(.bottom, 4)
+
+                    let cpuRows = VStack(spacing: 0) {
+                        ForEach(highCPU) { item in
+                            ProcessRow(item: item) { model.onRequestKill?(item) }
+                        }
+                    }
+                    if highCPU.count <= 6 {
+                        cpuRows
+                    } else {
+                        ScrollView { cpuRows }
+                            .frame(height: 6 * ProcessRow.height)
+                    }
+                    Spacer().frame(height: 6)
+                }
+            }
+
+            Divider()
+
+            // Футер
+            HStack(spacing: 12) {
+                Toggle("Автоскан 30 с", isOn: $model.autoScan)
+                    .toggleStyle(.checkbox)
+                    .controlSize(.small)
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                Toggle("Автоочистка PPID=1", isOn: $model.autoClean)
+                    .toggleStyle(.checkbox)
+                    .controlSize(.small)
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                    .help("Автоматически завершать только осиротевшие MCP/dev-процессы (PPID=1).")
+                Spacer()
+                Button("Выйти") {
+                    model.onQuit?()
+                }
+                .buttonStyle(.plain)
+                .font(.system(size: 12))
+                .foregroundStyle(.secondary)
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 9)
+        }
+        .frame(width: Self.width)
+        .background(VisualEffectBackground())
+        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .strokeBorder(Color.primary.opacity(0.14), lineWidth: 0.75)
+        )
+    }
+}
+
+struct ProcessRow: View {
+    static let height: CGFloat = 46
+    let item: ProcessItem
+    let onStop: () -> Void
+    @State private var hover = false
+
+    var body: some View {
+        HStack(spacing: 10) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(item.displayName)
+                    .font(.system(size: 13, weight: .medium))
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                Text(details)
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                    .monospacedDigit()
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+            }
+            Spacer(minLength: 6)
+            IconButton(symbol: "stop.circle", help: "Завершить процесс", role: .destructive, action: onStop)
+        }
+        .padding(.horizontal, 14)
+        .frame(height: Self.height)
+        .background(hover ? Color.primary.opacity(0.06) : .clear)
+        .onHover { hover = $0 }
+        .help(item.command)
+    }
+
+    private var details: String {
+        var parts = [
+            "PID \(item.pid)",
+            "CPU \(String(format: "%.0f%%", item.cpu))",
+            Fmt.memory(item.rssMB),
+            item.elapsed
+        ]
+        if item.category == .orphanMCP {
+            parts.append("PPID=1")
+        }
+        return parts.joined(separator: " · ")
+    }
+}
+
+struct IconButton: View {
+    let symbol: String
+    let help: String
+    var role: ButtonRole? = nil
+    let action: () -> Void
+    @State private var hover = false
+
+    var body: some View {
+        Button(role: role, action: action) {
+            Image(systemName: symbol)
+                .font(.system(size: 13))
+                .frame(width: 26, height: 24)
+                .foregroundStyle(role == .destructive && hover ? Color.red : Color.secondary)
+                .background(RoundedRectangle(cornerRadius: 6).fill(hover ? Color.primary.opacity(0.08) : .clear))
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { hover = $0 }
+        .help(help)
+        .accessibilityLabel(help)
+    }
+}
+
+struct VisualEffectBackground: NSViewRepresentable {
+    func makeNSView(context: Context) -> NSVisualEffectView {
+        let view = NSVisualEffectView()
+        view.material = .menu
+        view.blendingMode = .behindWindow
+        view.state = .active
+        return view
+    }
+
+    func updateNSView(_ nsView: NSVisualEffectView, context: Context) {}
+}
+
+// MARK: - Статичная плавающая панель (не уезжает за границы экрана при автоскрытии меню-бара)
+
+final class FloatingPanel: NSPanel {
+    override var canBecomeKey: Bool { true }
+    override var canBecomeMain: Bool { false }
+
+    init() {
+        super.init(
+            contentRect: NSRect(x: 0, y: 0, width: PanelView.width, height: 140),
+            styleMask: [.nonactivatingPanel, .borderless],
+            backing: .buffered,
+            defer: false
+        )
+        isOpaque = false
+        backgroundColor = .clear
+        hasShadow = true
+        level = .statusBar
+        collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient]
+        isMovable = false
+        hidesOnDeactivate = false
+    }
+
+    override func cancelOperation(_ sender: Any?) {
+        orderOut(nil)
+    }
 }
 
 // MARK: - AppDelegate
 
-final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
+@MainActor
+final class AppDelegate: NSObject, NSApplicationDelegate {
     private var statusItem: NSStatusItem!
-    private let popover = NSPopover()
-    private let contentVC = PopoverViewController()
+    private let panel = FloatingPanel()
+    private let model = GuardModel()
+    private var hostingView: NSHostingView<PanelView>!
     private var scanTimer: Timer?
-    private var isScanning = false
-    private var totalCleaned = 0
+    private var outsideClickMonitor: Any?
+    private var escapeKeyMonitor: Any?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
@@ -742,88 +598,59 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             button.focusRingType = .none
             button.setButtonType(.momentaryPushIn)
             button.target = self
-            button.action = #selector(togglePopover)
+            button.action = #selector(togglePanel)
         }
 
-        popover.delegate = self
-        popover.contentViewController = contentVC
-        popover.behavior = .transient
-        popover.animates = true
-        popover.contentSize = NSSize(width: PopoverViewController.popoverWidth, height: 158)
+        hostingView = NSHostingView(rootView: PanelView(model: model))
+        hostingView.wantsLayer = true
+        hostingView.layer?.backgroundColor = NSColor.clear.cgColor
+        panel.contentView = hostingView
 
-        contentVC.onRefreshRequested = { [weak self] in self?.performScan() }
-        contentVC.onKillItem = { [weak self] item in self?.confirmAndKill(item) }
-        contentVC.onKillAllOrphans = { [weak self] items in self?.confirmAndKillAll(items) }
-        contentVC.onToggleAutoScan = { [weak self] enabled in
-            Preferences.shared.autoScan = enabled
-            self?.configureTimer()
-        }
-        contentVC.onToggleAutoClean = { [weak self] enabled in
-            Preferences.shared.autoCleanOrphans = enabled
-            if enabled {
-                self?.performScan()
+        model.onDataUpdated = { [weak self] in
+            self?.updateStatusButton()
+            if self?.panel.isVisible == true {
+                self?.resizeAndPositionPanel(keepCurrentOrigin: true)
             }
         }
-        contentVC.onPreferredHeightChanged = { [weak self] size in
-            guard let self = self else { return }
-            self.popover.contentSize = size
+        model.onTimerSettingChanged = { [weak self] in
+            self?.configureTimer()
         }
-        contentVC.onQuit = { NSApp.terminate(nil) }
+        model.onRequestKill = { [weak self] item in
+            self?.confirmAndKill(item)
+        }
+        model.onRequestKillAll = { [weak self] items in
+            self?.confirmAndKillAll(items)
+        }
+        model.onQuit = { NSApp.terminate(nil) }
 
-        performScan()
+        escapeKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            if event.keyCode == 53, self?.panel.isVisible == true {
+                self?.hidePanel()
+                return nil
+            }
+            return event
+        }
+
+        updateStatusButton()
+        model.refresh()
         configureTimer()
-    }
-
-    func popoverDidClose(_ notification: Notification) {
-        statusItem.button?.highlight(false)
-        statusItem.button?.state = .off
     }
 
     private func configureTimer() {
         scanTimer?.invalidate()
         scanTimer = nil
-        guard Preferences.shared.autoScan else { return }
+        guard model.autoScan else { return }
         scanTimer = Timer.scheduledTimer(withTimeInterval: 30.0, repeats: true) { [weak self] _ in
-            self?.performScan()
+            Task { @MainActor in self?.model.refresh() }
         }
     }
 
-    private func performScan() {
-        guard !isScanning else { return }
-        isScanning = true
-        DispatchQueue.global(qos: .utility).async { [weak self] in
-            let result = ProcessScanner.scan()
-            DispatchQueue.main.async {
-                guard let self = self else { return }
-
-                // Если включена автоочистка и найдены осиротевшие MCP-процессы — чистим их автоматически
-                if Preferences.shared.autoCleanOrphans && !result.orphans.isEmpty {
-                    let orphansToClean = result.orphans
-                    ProcessScanner.terminateAll(orphansToClean) { [weak self] killed in
-                        guard let self = self else { return }
-                        self.totalCleaned += killed
-                        let fresh = ProcessScanner.scan()
-                        self.isScanning = false
-                        self.updateStatusButton(with: fresh)
-                        self.contentVC.update(with: fresh, totalCleaned: self.totalCleaned)
-                    }
-                    return
-                }
-
-                self.isScanning = false
-                self.updateStatusButton(with: result)
-                self.contentVC.update(with: result, totalCleaned: self.totalCleaned)
-            }
-        }
-    }
-
-    private func updateStatusButton(with result: ScanResult) {
+    private func updateStatusButton() {
         guard let button = statusItem.button else { return }
-        let orphanCount = result.orphans.count
-        let highCount = result.highCPU.count
+        let orphanCount = model.scan.orphans.count
+        let highCount = model.scan.highCPU.count
         let total = orphanCount + highCount
 
-        // Гарантированно сбрасываем системную синюю подсветку
         button.highlight(false)
         button.state = .off
 
@@ -831,8 +658,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             let sym = NSImage(systemSymbolName: "waveform.path.ecg", accessibilityDescription: "Process Guard")
             sym?.isTemplate = true
             button.image = sym
-            button.title = ""
             button.contentTintColor = nil
+            button.title = ""
         } else {
             let symbolName = orphanCount > 0 ? "exclamationmark.triangle.fill" : "flame.fill"
             let color: NSColor = orphanCount > 0 ? .systemRed : .systemOrange
@@ -845,62 +672,149 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         }
     }
 
+    @objc private func togglePanel() {
+        if panel.isVisible {
+            hidePanel()
+        } else {
+            showPanel()
+        }
+    }
+
+    private func showPanel() {
+        statusItem.button?.highlight(false)
+        model.refresh()
+        resizeAndPositionPanel(keepCurrentOrigin: false)
+        panel.makeKeyAndOrderFront(nil)
+        startOutsideClickMonitor()
+    }
+
+    private func hidePanel() {
+        panel.orderOut(nil)
+        statusItem.button?.highlight(false)
+        statusItem.button?.state = .off
+        stopOutsideClickMonitor()
+    }
+
+    /// Статичное позиционирование строго внутри `visibleFrame` активного экрана —
+    /// окно никогда не уходит за границы экрана даже при автоскрытии строки меню.
+    private func resizeAndPositionPanel(keepCurrentOrigin: Bool) {
+        hostingView.layoutSubtreeIfNeeded()
+        let fitting = hostingView.fittingSize
+        let size = NSSize(width: PanelView.width, height: max(110, ceil(fitting.height)))
+
+        let anchorRect: NSRect = {
+            if let btn = statusItem.button, let win = btn.window {
+                return win.convertToScreen(btn.convert(btn.bounds, to: nil))
+            }
+            return .zero
+        }()
+
+        let screen = NSScreen.screens.first(where: { $0.frame.contains(CGPoint(x: anchorRect.midX, y: anchorRect.midY)) })
+            ?? NSScreen.main
+            ?? NSScreen.screens.first
+
+        guard let visible = screen?.visibleFrame else {
+            panel.setContentSize(size)
+            return
+        }
+
+        let margin: CGFloat = 10
+        var originX: CGFloat
+        var topY: CGFloat
+
+        if keepCurrentOrigin && panel.isVisible {
+            originX = panel.frame.origin.x
+            topY = panel.frame.maxY
+        } else {
+            // Центрируем под иконкой, если она в видимой зоне, иначе — в правом верхнем углу экрана
+            if anchorRect != .zero && anchorRect.midX >= visible.minX && anchorRect.midX <= visible.maxX {
+                originX = anchorRect.midX - size.width / 2
+            } else {
+                originX = visible.maxX - size.width - margin
+            }
+            topY = visible.maxY - 6
+        }
+
+        // Жёсткий clamp в видимую область экрана
+        originX = min(max(originX, visible.minX + margin), visible.maxX - size.width - margin)
+        topY = min(topY, visible.maxY - 4)
+        let originY = max(visible.minY + margin, topY - size.height)
+
+        panel.setFrame(NSRect(x: round(originX), y: round(originY), width: size.width, height: size.height), display: true)
+    }
+
+    private func startOutsideClickMonitor() {
+        stopOutsideClickMonitor()
+        outsideClickMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
+            guard let self = self, self.panel.isVisible else { return }
+            let click = NSEvent.mouseLocation
+            if self.panel.frame.contains(click) { return }
+            if let btn = self.statusItem.button, let win = btn.window {
+                let btnRect = win.convertToScreen(btn.convert(btn.bounds, to: nil))
+                if btnRect.contains(click) { return }
+            }
+            self.hidePanel()
+        }
+    }
+
+    private func stopOutsideClickMonitor() {
+        if let m = outsideClickMonitor {
+            NSEvent.removeMonitor(m)
+            outsideClickMonitor = nil
+        }
+    }
+
     private func confirmAndKill(_ item: ProcessItem) {
+        hidePanel()
         let alert = NSAlert()
         alert.alertStyle = item.category == .orphanMCP ? .informational : .warning
         alert.messageText = "Завершить «\(item.displayName)» (PID \(item.pid))?"
         let detail = item.command.count > 260 ? String(item.command.prefix(260)) + "…" : item.command
-        alert.informativeText = "\(item.subtitle)\n\nКоманда:\n\(detail)\n\nСначала будет отправлен SIGTERM, при отсутствии ответа — SIGKILL."
+        alert.informativeText = "CPU \(String(format: "%.1f%%", item.cpu)) · \(Fmt.memory(item.rssMB)) · \(item.elapsed)\n\nКоманда:\n\(detail)\n\nСначала будет отправлен SIGTERM, при отсутствии ответа — SIGKILL."
         alert.addButton(withTitle: "Завершить")
         alert.addButton(withTitle: "Отмена")
 
         NSApp.activate(ignoringOtherApps: true)
-        let response = alert.runModal()
-        guard response == .alertFirstButtonReturn else { return }
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
 
+        model.busy = true
         ProcessScanner.terminate(pid: item.pid) { [weak self] ok in
-            if ok { self?.totalCleaned += 1 }
-            self?.performScan()
+            guard let self = self else { return }
+            if ok { self.model.totalCleaned += 1 }
+            self.model.busy = false
+            self.model.refresh()
         }
     }
 
     private func confirmAndKillAll(_ items: [ProcessItem]) {
         guard !items.isEmpty else { return }
+        hidePanel()
         let alert = NSAlert()
         alert.alertStyle = .warning
         alert.messageText = "Завершить все осиротевшие MCP-процессы (\(items.count))?"
-        let list = items.map { "• \($0.displayName) (PID \($0.pid), CPU \(String(format: "%.1f%%", $0.cpu)))" }.joined(separator: "\n")
+        let list = items.map { "• \($0.displayName) (PID \($0.pid), CPU \(String(format: "%.0f%%", $0.cpu)))" }.joined(separator: "\n")
         alert.informativeText = "\(list)\n\nЗащищённые службы (bridge-service.mjs, figma_agent, GUI-приложения) не затрагиваются."
         alert.addButton(withTitle: "Очистить все")
         alert.addButton(withTitle: "Отмена")
 
         NSApp.activate(ignoringOtherApps: true)
-        let response = alert.runModal()
-        guard response == .alertFirstButtonReturn else { return }
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
 
+        model.busy = true
         ProcessScanner.terminateAll(items) { [weak self] killed in
-            self?.totalCleaned += killed
-            self?.performScan()
-        }
-    }
-
-    @objc private func togglePopover() {
-        guard let button = statusItem.button else { return }
-        if popover.isShown {
-            popover.performClose(nil)
-            button.highlight(false)
-        } else {
-            performScan()
-            popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
-            button.highlight(false)
-            popover.contentViewController?.view.window?.makeFirstResponder(nil)
+            guard let self = self else { return }
+            self.model.totalCleaned += killed
+            self.model.busy = false
+            self.model.refresh()
         }
     }
 }
 
 // MARK: - Entry
 
-let app = NSApplication.shared
-let delegate = AppDelegate()
-app.delegate = delegate
-app.run()
+MainActor.assumeIsolated {
+    let app = NSApplication.shared
+    let delegate = AppDelegate()
+    app.delegate = delegate
+    app.run()
+}

@@ -16,6 +16,7 @@ echo "Сборка ProcessGuard..."
 swiftc \
   -O \
   -framework AppKit \
+  -framework SwiftUI \
   -framework Foundation \
   "$ROOT_DIR/src/main.swift" \
   -o "$MACOS_DIR/ProcessGuard"
